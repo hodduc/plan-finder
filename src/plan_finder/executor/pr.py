@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 
 
@@ -44,9 +45,12 @@ def generate_pr_content(
     if model:
         cmd.extend(["--model", model])
 
+    env = os.environ.copy()
+    env.setdefault("CLAUDE_CONFIG_DIR", os.path.expanduser("~/.claude"))
+
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=120,
+            cmd, capture_output=True, text=True, timeout=120, env=env,
         )
         if result.returncode == 0 and result.stdout.strip():
             return _parse_title_and_body(result.stdout.strip())

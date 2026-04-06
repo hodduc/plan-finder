@@ -26,6 +26,7 @@ def _load_state(report_dir: Path) -> dict:
     state_file = report_dir / ".executor-state.json"
     if state_file.exists():
         return json.loads(state_file.read_text(encoding="utf-8"))
+    else:
     return {"executed_plans": []}
 
 
@@ -263,8 +264,10 @@ def _run_implementation_loop(
 
     if result.returncode != 0:
         console.print(f"[red]Claude exited with code {result.returncode}[/red]")
+        if result.stdout:
+            console.print(f"[dim]stdout: {rich_escape(result.stdout[:500])}[/dim]")
         if result.stderr:
-            console.print(f"[dim]{rich_escape(result.stderr[:500])}[/dim]")
+            console.print(f"[dim]stderr: {rich_escape(result.stderr[:500])}[/dim]")
         remove_worktree(repo_path, wt_path)
         return None
 
@@ -431,6 +434,171 @@ def _create_pr_phase(
 
 
 # ---------------------------------------------------------------------------
+# Batch mode: multiple plans → single worktree → single PR
+# ---------------------------------------------------------------------------
+
+def _implement_single_in_worktree(
+    plan_path: Path,
+    wt_path: str,
+    model: str | None,
+    gate: str,
+) -> bool:
+    """Implement one plan in an existing worktree. Returns True if changes were made."""
+    title = _parse_title(plan_path)
+    plan_content = plan_path.read_text(encoding="utf-8")
+
+    console.print(f"\n[bold blue]--- Plan: {rich_escape(title)} ---[/bold blue]")
+
+    prompt_content = plan_content
+    while True:
+        console.print("[bold]Running Claude implementation...[/bold]")
+        with LiveStatus() as status:
+            status.update(f"Claude is implementing: {title}")
+            try:
+                result = run_implementation(prompt_content, wt_path, model)
+            except subprocess.TimeoutExpired:
+                console.print("[red]Implementation timed out.[/red]")
+                return False
+
+        if result.returncode != 0:
+            console.print(f"[red]Claude exited with code {result.returncode}[/red]")
+            if result.stdout:
+                console.print(f"[dim]stdout: {rich_escape(result.stdout[:500])}[/dim]")
+            if result.stderr:
+                console.print(f"[dim]stderr: {rich_escape(result.stderr[:500])}[/dim]")
+            return False
+
+        diff = _get_diff(wt_path)
+        diff_stat = _get_diff_stat(wt_path)
+
+        if not diff.strip():
+            console.print("[yellow]No changes were made for this plan.[/yellow]")
+            return False
+
+        console.print(f"\n[bold]Diff summary:[/bold]\n{diff_stat}")
+
+        if gate == "full":
+            console.print(Panel(
+                Syntax(diff, "diff", theme="monokai", line_numbers=False, word_wrap=True),
+                title=f"[bold]Changes: {rich_escape(title)}[/bold]",
+                border_style="cyan",
+            ))
+
+            _flush_stdin()
+            action = Prompt.ask(
+                "[bold]Action[/bold] [dim](a=approve, r=retry with feedback, s=skip)[/dim]",
+                choices=["a", "r", "s"],
+                default="a",
+            )
+
+            if action == "s":
+                # Revert changes for this plan
+                subprocess.run(["git", "checkout", "."], cwd=wt_path,
+                               capture_output=True, text=True)
+                subprocess.run(["git", "clean", "-fd"], cwd=wt_path,
+                               capture_output=True, text=True)
+                return False
+
+            if action == "r":
+                # Revert and retry
+                subprocess.run(["git", "checkout", "."], cwd=wt_path,
+                               capture_output=True, text=True)
+                subprocess.run(["git", "clean", "-fd"], cwd=wt_path,
+                               capture_output=True, text=True)
+                feedback = Prompt.ask("[bold]Feedback for retry[/bold]")
+                prompt_content = plan_content + f"\n\n---\nADDITIONAL FEEDBACK FROM REVIEWER:\n{feedback}"
+                continue
+
+        # Commit this plan's changes
+        _commit_changes(wt_path, title)
+        console.print(f"[green]Committed changes for: {rich_escape(title)}[/green]")
+        return True
+
+
+def _run_batch(
+    selected: list[Path],
+    repo_path: str,
+    base_branch: str,
+    model: str | None,
+    gate: str,
+    dry_run: bool,
+    state: dict,
+    report_dir: Path,
+) -> list[dict]:
+    """Implement multiple plans in a single worktree and create one PR."""
+    # Use combined name for branch
+    combined_title = " + ".join(_parse_title(p) for p in selected)
+    branch_label = f"batch-{len(selected)}-plans"
+
+    try:
+        wt_path, branch = create_worktree(repo_path, branch_label, base_branch)
+    except subprocess.CalledProcessError as e:
+        console.print(f"[red]Failed to create worktree:[/red] {e.stderr or e}")
+        return []
+
+    console.print(f"  Worktree: [dim]{wt_path}[/dim]")
+    console.print(f"  Branch:   [dim]{branch}[/dim]")
+
+    implemented_titles: list[str] = []
+    combined_plan_content = ""
+
+    for plan_path in selected:
+        title = _parse_title(plan_path)
+        success = _implement_single_in_worktree(plan_path, wt_path, model, gate)
+        if success:
+            implemented_titles.append(title)
+            combined_plan_content += plan_path.read_text(encoding="utf-8") + "\n\n---\n\n"
+
+    if not implemented_titles:
+        console.print("[yellow]No plans were successfully implemented.[/yellow]")
+        remove_worktree(repo_path, wt_path)
+        return []
+
+    # Get the full diff for PR body (all commits vs base)
+    diff_result = subprocess.run(
+        ["git", "diff", f"{base_branch}...HEAD"],
+        cwd=wt_path, capture_output=True, text=True,
+    )
+    # Fallback: if base_branch ref fails, use git log diff
+    full_diff = diff_result.stdout if diff_result.returncode == 0 else ""
+    if not full_diff:
+        diff_result = subprocess.run(
+            ["git", "diff", "HEAD~" + str(len(implemented_titles)), "HEAD"],
+            cwd=wt_path, capture_output=True, text=True,
+        )
+        full_diff = diff_result.stdout
+
+    # Phase 4: PR creation for the batch
+    console.print(f"\n[bold green]Implemented {len(implemented_titles)} plan(s) in batch.[/bold green]")
+    for t in implemented_titles:
+        console.print(f"  - {rich_escape(t)}")
+
+    info = _create_pr_phase(
+        title=combined_title,
+        plan_content=combined_plan_content,
+        diff=full_diff,
+        wt_path=wt_path,
+        branch=branch,
+        repo_path=repo_path,
+        base_branch=base_branch,
+        model=model,
+        gate=gate,
+        dry_run=dry_run,
+    )
+
+    results: list[dict] = []
+    if info:
+        # Record each plan as executed
+        for t in implemented_titles:
+            entry = {"title": t, "branch": branch, "pr_url": info.get("pr_url", ""), "executed_at": datetime.now().isoformat()}
+            state.setdefault("executed_plans", []).append(entry)
+            results.append(entry)
+        _save_state(report_dir, state)
+
+    return results
+
+
+# ---------------------------------------------------------------------------
 # Main entry: run all selected plans
 # ---------------------------------------------------------------------------
 
@@ -466,24 +634,37 @@ def run_executor(
     if max_plans:
         selected = selected[:max_plans]
 
-    console.print(f"\n[bold green]Executing {len(selected)} plan(s).[/bold green]")
-
-    results: list[dict] = []
-    for plan_path in selected:
-        info = implement_and_review(
-            plan_path=plan_path,
-            repo_path=repo_path,
-            base_branch=base_branch,
-            model=model,
-            gate=gate,
-            dry_run=dry_run,
+    # Ask batch vs individual when multiple plans selected
+    batch = False
+    if len(selected) > 1 and gate == "full":
+        _flush_stdin()
+        batch_choice = Prompt.ask(
+            f"[bold]{len(selected)}개 플랜이 선택됨.[/bold] 하나의 PR로 묶을까요?",
+            choices=["y", "n"],
+            default="y",
         )
-        if info:
-            # Record execution in state
-            info["executed_at"] = datetime.now().isoformat()
-            state.setdefault("executed_plans", []).append(info)
-            _save_state(report_dir, state)
-            results.append(info)
+        batch = batch_choice == "y"
+
+    console.print(f"\n[bold green]Executing {len(selected)} plan(s){' (batch)' if batch else ''}.[/bold green]")
+
+    if batch:
+        results = _run_batch(selected, repo_path, base_branch, model, gate, dry_run, state, report_dir)
+    else:
+        results: list[dict] = []
+        for plan_path in selected:
+            info = implement_and_review(
+                plan_path=plan_path,
+                repo_path=repo_path,
+                base_branch=base_branch,
+                model=model,
+                gate=gate,
+                dry_run=dry_run,
+            )
+            if info:
+                info["executed_at"] = datetime.now().isoformat()
+                state.setdefault("executed_plans", []).append(info)
+                _save_state(report_dir, state)
+                results.append(info)
 
     # Summary
     console.print(f"\n[bold]{'='*60}[/bold]")

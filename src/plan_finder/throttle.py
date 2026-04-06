@@ -25,6 +25,35 @@ class NoActiveSession(RuntimeError):
     """ccusage found no active session block."""
 
 
+def _run_ccusage() -> subprocess.CompletedProcess:
+    """Try running ccusage via npx, then pnpx.
+
+    Raises CcusageNotInstalled if none found.
+    Raises subprocess.TimeoutExpired on timeout.
+    """
+    args = ["blocks", "--json", "--active"]
+    runners = [
+        ["npx", "-y", "ccusage"],
+        ["pnpx", "ccusage"],
+    ]
+    last_exc: Exception | None = None
+    for runner in runners:
+        try:
+            return subprocess.run(
+                runner + args,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except FileNotFoundError:
+            last_exc = FileNotFoundError(f"{runner[0]} not found")
+            continue
+    raise CcusageNotInstalled(
+        "ccusage is required but not installed. "
+        "Install npm/npx or pnpm/pnpx to use ccusage."
+    )
+
+
 def detect_session() -> dict:
     """Auto-detect current session info from ccusage.
 
@@ -38,16 +67,9 @@ def detect_session() -> dict:
     Raises NoActiveSession if no active block found.
     """
     try:
-        json_result = subprocess.run(
-            ["ccusage", "blocks", "--json", "--active"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except FileNotFoundError:
-        raise CcusageNotInstalled(
-            "ccusage is required but not installed. Install it with: brew install ccusage"
-        )
+        json_result = _run_ccusage()
+    except CcusageNotInstalled:
+        raise
     except subprocess.TimeoutExpired:
         raise NoActiveSession("ccusage timed out (30s). Skipping session detection.")
 

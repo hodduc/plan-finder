@@ -12,6 +12,7 @@ dependencies = [
 
 [project.scripts]
 plan-finder = "plan_finder.cli:app"
+plan-executor = "plan_finder.executor.cli:app"
 
 [build-system]
 requires = ["hatchling"]

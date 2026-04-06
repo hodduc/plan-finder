@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 
 
@@ -39,10 +40,14 @@ def run_implementation(
     if model:
         cmd.extend(["--model", model])
 
+    env = os.environ.copy()
+    env.setdefault("CLAUDE_CONFIG_DIR", os.path.expanduser("~/.claude"))
+
     return subprocess.run(
         cmd,
         cwd=worktree_path,
         capture_output=True,
         text=True,
         timeout=timeout,
+        env=env,
     )
